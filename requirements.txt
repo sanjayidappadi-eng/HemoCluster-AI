@@ -1,11 +1,11 @@
 streamlit
-pandas
 numpy
+pandas
 plotly
 scikit-learn
 scipy
-openpyxl
-easyocr
-PyMuPDF
 requests
-streamlit-autorefresh
+easyocr
+opencv-python-headless
+openpyxl
+PyMuPDF
