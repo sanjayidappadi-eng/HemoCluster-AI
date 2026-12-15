@@ -1,96 +1,90 @@
-import io
 import re
 import numpy as np
 import pandas as pd
 import streamlit as st
 import plotly.express as px
+import requests
 from sklearn.cluster import KMeans, DBSCAN
 from sklearn.preprocessing import StandardScaler
 from sklearn.decomposition import PCA
 from sklearn.ensemble import IsolationForest
-from sklearn.metrics import (silhouette_score, davies_bouldin_score, calinski_harabasz_score, accuracy_score, precision_recall_fscore_support, confusion_matrix)
-from sklearn.model_selection import train_test_split
+from sklearn.metrics import silhouette_score, accuracy_score, precision_recall_fscore_support, confusion_matrix
 from scipy.optimize import linear_sum_assignment
-
 st.set_page_config(page_title='HemoCluster AI', page_icon='🩸', layout='wide')
-st.markdown('''<style>.stApp {background:linear-gradient(135deg,#101827,#182b3c);color:#eef4ff} [data-testid="stMetric"] {background:#23374b;border:1px solid #476078;border-radius:15px;padding:18px} h1,h2,h3 {color:#f2f6ff}</style>''', unsafe_allow_html=True)
 st.title('🩸 HemoCluster AI')
-st.caption('Blood parameter analysis • Unsupervised patient grouping • Research prototype')
-st.warning('Educational research only. Clusters and anomaly flags are not medical diagnoses. Use de-identified data and consistent laboratory units.')
-PARAMS={'Hb':('g/dL',13.5),'RBC':('10^6/µL',4.8),'WBC':('10^3/µL',7.0),'PLT':('10^3/µL',250.),'HCT':('%',42.),'MCV':('fL',88.),'MCH':('pg',29.),'MCHC':('g/dL',33.),'RDW':('%',13.)}
-ALIASES={'Hb':['hb','hgb','hemoglobin','haemoglobin'],'RBC':['rbc','red blood cell count'],'WBC':['wbc','white blood cell count'],'PLT':['plt','platelets','platelet count'],'HCT':['hct','hematocrit','haematocrit'],'MCV':['mcv'],'MCH':['mch'],'MCHC':['mchc'],'RDW':['rdw','rdw-cv']}
-def demo():
-    rng=np.random.default_rng(42)
-    centers=[[13.8,4.8,7,250,42,88,29,33,13],[9.2,3.6,7,270,30,73,23,31,17],[13.5,4.7,16,320,41,88,29,33,14]]
-    frames=[]
-    for i,c in enumerate(centers):
-        a=rng.normal(c,[.8,.3,1.2,30,3,4,2,1,1],(100,9))
-        f=pd.DataFrame(a,columns=PARAMS);f['Label']=f'Synthetic group {i+1}';frames.append(f)
-    return pd.concat(frames,ignore_index=True).round(2)
-
-def normalize(df):
-    rename={}
-    for c in df.columns:
-        for p,aliases in ALIASES.items():
-            if str(c).strip().lower() in aliases: rename[c]=p
-    return df.rename(columns=rename)
-
+st.warning('Research only. Use de-identified CBC data in consistent units; not a diagnosis.')
+params = ['Hb','RBC','WBC','PLT','HCT','MCV','MCH','MCHC','RDW']
+units = ['g/dL','10^6/µL','10^3/µL','10^3/µL','%','fL','pg','g/dL','%']
+defaults = [13.5,4.8,7.,250.,42.,88.,29.,33.,13.]
+mode = st.sidebar.radio('Input',['Demo','CSV / Excel','Manual','Image / PDF','Live API'])
+algo = st.sidebar.selectbox('Algorithm',['K-Means','DBSCAN'])
+k = st.sidebar.slider('Clusters',2,8,3)
+rng = np.random.default_rng(42)
+centers = [defaults,[9.2,3.6,7,270,30,73,23,31,17],[13.5,4.7,16,320,41,88,29,33,14]]
+df = pd.concat([pd.DataFrame(rng.normal(c,[.8,.3,1.2,30,3,4,2,1,1],(100,9)),columns=params).assign(Label=i) for i,c in enumerate(centers)],ignore_index=True)
+incoming = None
 @st.cache_resource
-def reader():
+def ocr():
     import easyocr
     return easyocr.Reader(['en'],gpu=False)
-
-def extract(text):
-    result={}
-    for p,aliases in ALIASES.items():
-        for alias in sorted(aliases,key=len,reverse=True):
-            m=re.search(r'(?<![\w])'+re.escape(alias)+r'\s*[:=]?\s*(\d+(?:\.\d+)?)',text,re.I)
-            if m: result[p]=float(m.group(1));break
-    return result
-
-mode=st.sidebar.radio('Input source',['Synthetic demo','CSV / Excel','Manual entry','Image / PDF report','Live API'])
-algorithm=st.sidebar.selectbox('Clustering algorithm',['K-Means','DBSCAN'])
-k=st.sidebar.slider('K-Means clusters',2,8,3)
-eps=st.sidebar.slider('DBSCAN epsilon',0.2,5.0,1.2)
-min_samples=st.sidebar.slider('DBSCAN minimum samples',2,20,5)
-contamination=st.sidebar.slider('Expected anomaly fraction',0.01,0.20,0.05)
-reference=None; incoming=None; df=None
 try:
-    if mode=='Synthetic demo': df=demo();st.info('Synthetic data: metrics do not establish clinical performance.')
-    elif mode=='CSV / Excel':
-        f=st.file_uploader('Upload de-identified CBC dataset',type=['csv','xlsx'])
-        if f: df=pd.read_csv(f) if f.name.lower().endswith('.csv') else pd.read_excel(f)
-    elif mode=='Manual entry':
-        cols=st.columns(3); values={}
-        for i,(p,(unit,default)) in enumerate(PARAMS.items()): values[p]=cols[i%3].number_input(f'{p} ({unit})',min_value=0.,value=default)
-        incoming=pd.DataFrame([values])
-    elif mode=='Image / PDF report':
-        f=st.file_uploader('Upload CBC report (not microscope image)',type=['png','jpg','jpeg','pdf'])
-        if f:
-            if st.button('Extract report text'):
-                with st.spinner('Extracting text...'):
-                    if f.name.lower().endswith('.pdf'):
-                        import fitz
-                        doc=fitz.open(stream=f.getvalue(),filetype='pdf'); parts=[]
-                        for page in doc:
-                            t=page.get_text()
-                            if not t.strip(): t='\n'.join(reader().readtext(page.get_pixmap(dpi=160).tobytes('png'),detail=0))
-                            parts.append(t)
-                        text='\n'.join(parts)
-                    else: text='\n'.join(reader().readtext(f.getvalue(),detail=0))
-                    st.session_state['ocr_text']=text
-            if 'ocr_text' in st.session_state:
-                text=st.text_area('Verify extracted text',st.session_state['ocr_text']); values=extract(text)
-                st.warning('Correct OCR values and convert units before analysis. Missing fields remain blank.')
-                incoming=st.data_editor(pd.DataFrame([values],columns=list(PARAMS)),key='ocr_edit')
+    if mode == 'CSV / Excel':
+        f = st.file_uploader('Upload CBC dataset',type=['csv','xlsx'])
+        if f is None: st.stop()
+        df = pd.read_csv(f) if f.name.lower().endswith('.csv') else pd.read_excel(f)
+    elif mode == 'Manual':
+        incoming = pd.DataFrame([{p:st.number_input(f'{p} ({u})',min_value=0.,value=v) for p,u,v in zip(params,units,defaults)}])
+    elif mode == 'Image / PDF':
+        f = st.file_uploader('Upload CBC report',type=['png','jpg','jpeg','pdf'])
+        if f is None: st.stop()
+        if f.name.lower().endswith('.pdf'):
+            import fitz
+            with fitz.open(stream=f.getvalue(),filetype='pdf') as doc:
+                text = '\n'.join(p.get_text() or '\n'.join(ocr().readtext(p.get_pixmap(dpi=160).tobytes('png'),detail=0)) for p in doc)
+        else: text = '\n'.join(ocr().readtext(f.getvalue(),detail=0))
+        text = st.text_area('Verify OCR text and units',text)
+        values = {p:float(m.group(1)) for p in params if (m:=re.search(r'\b'+p+r'\s*[:=]?\s*(\d+(?:\.\d+)?)',text,re.I))}
+        incoming = st.data_editor(pd.DataFrame([values],columns=params,dtype=float))
+    elif mode == 'Live API':
+        url = st.text_input('HTTPS JSON endpoint')
+        if not url.startswith('https://') or not st.button('Fetch readings'): st.stop()
+        response = requests.get(url,timeout=10); response.raise_for_status()
+        data = response.json(); incoming = pd.DataFrame(data if isinstance(data,list) else [data])
+except Exception as e:
+    st.error(str(e)); st.stop()
+df = df.rename(columns={c:p for c in df.columns for p in params if str(c).strip().lower()==p.lower()})
+features = [p for p in params if p in df and pd.to_numeric(df[p],errors='coerce').replace([np.inf,-np.inf],np.nan).notna().any()]
+if len(features)<2 or len(df)<=k: st.error('Need at least two CBC columns and more records than clusters.'); st.stop()
+X = df[features].apply(pd.to_numeric,errors='coerce').replace([np.inf,-np.inf],np.nan)
+X = X.fillna(X.median()); scaler = StandardScaler(); Z = scaler.fit_transform(X)
+model = KMeans(n_clusters=k,n_init=10,random_state=42) if algo=='K-Means' else DBSCAN(eps=1.2,min_samples=5)
+labels = model.fit_predict(Z); detector = IsolationForest(contamination=.05,random_state=42).fit(Z)
+df['Cluster'] = labels; df['Detected'] = np.where(detector.predict(Z)==-1,'Anomaly','Typical')
+if mode!='CSV / Excel': st.info('Synthetic reference data; scores are not clinical performance.')
+a,b,c = st.columns(3)
+a.metric('Records',len(df)); b.metric('Clusters',len(set(labels)-{-1})); c.metric('Detected',int((df['Detected']=='Anomaly').sum()))
+P = PCA(n_components=2).fit_transform(Z)
+st.plotly_chart(px.scatter(x=P[:,0],y=P[:,1],color=labels.astype(str),title='Patient Clusters'))
+mask = labels!=-1
+if 1<len(set(labels[mask]))<mask.sum(): st.metric('Silhouette Score',round(silhouette_score(Z[mask],labels[mask]),3))
+if 'Label' in df and df['Label'].notna().all():
+    actual = df['Label'].astype(str); table = pd.crosstab(actual[mask],labels[mask])
+    r,c = linear_sum_assignment(-table.to_numpy()); mapping = {table.columns[j]:str(table.index[i]) for i,j in zip(r,c)}
+    pred = [mapping.get(x,'Unmapped') for x in labels]
+    p,r,f,_ = precision_recall_fscore_support(actual,pred,average='weighted',zero_division=0)
+    st.caption('In-sample cluster agreement, not independent test accuracy.')
+    for col,(name,val) in zip(st.columns(4),[('Accuracy',accuracy_score(actual,pred)),('Precision',p),('Recall',r),('F1 Score',f)]): col.metric(name,f'{val:.2%}')
+    names = sorted(set(actual)|set(pred))
+    st.plotly_chart(px.imshow(confusion_matrix(actual,pred,labels=names),x=names,y=names,text_auto=True,title='Confusion Matrix (actual rows, predicted columns)'))
+else: st.info('Add a ground-truth Label column for classification metrics.')
+if incoming is not None:
+    st.subheader('New patient analysis — synthetic reference')
+    new = incoming.reindex(columns=features).apply(pd.to_numeric,errors='coerce')
+    if new.empty or not np.isfinite(new.to_numpy()).all(): st.warning('Provide all required CBC values in consistent units.')
     else:
-        st.info('Live input via HTTPS JSON endpoint. Refresh manually or enable polling. Endpoint must return a record or list of records with CBC fields.')
-        url=st.text_input('HTTPS endpoint'); token=st.text_input('Optional bearer token',type='password')
-        poll=st.checkbox('Poll every 10 seconds')
-        if poll:
-            from streamlit_autorefresh import st_autorefresh
-            st_autorefresh(interval=10000,key='live_poll')
-        if url and (st.button('Fetch latest readings') or poll):
-            import requests
-            if not url.startswith('https://'): raise ValueError('Use HTTPS.')
-            try:
+        scaled = scaler.transform(new); incoming['Detected'] = np.where(detector.predict(scaled)==-1,'Anomaly','Typical')
+        if algo=='K-Means': incoming['Cluster'] = model.predict(scaled)
+        else: st.info('DBSCAN does not predict new patient clusters.')
+        st.dataframe(incoming); st.download_button('Download patient results',incoming.to_csv(index=False),'patient.csv')
+st.dataframe(df)
+st.download_button('Download Results',df.to_csv(index=False),'results.csv')
