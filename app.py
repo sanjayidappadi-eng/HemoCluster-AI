@@ -93,4 +93,4 @@ try:
         if url and (st.button('Fetch latest readings') or poll):
             import requests
             if not url.startswith('https://'): raise ValueError('Use HTTPS.')
-            r=requests.get(url,headers={'Authorization':f'Bearer {token}'} if token else {},timeout=10);r.raise_for_status(); data=r.json()
+            try:
